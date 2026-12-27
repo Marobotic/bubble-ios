@@ -1,0 +1,101 @@
+name: ios
+
+on:
+  push:
+    branches: [main, 'ios*']
+  workflow_dispatch:
+    inputs:
+      base_url:
+        description: 'Server without /api/v1, e.g. https://host or http://address:8787. The app that comes out contains it, and everybody can download that.'
+        default: ''
+      release:
+        description: 'For the store: without the sample-data switch'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+        working-directory: ios
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      - name: Tools
+        run: |
+          brew install xcodegen
+          command -v xcbeautify || brew install xcbeautify
+
+      - name: Test BubbleCore
+        run: swift test --package-path Packages/BubbleCore 2>&1 | tee "$RUNNER_TEMP/test.log"
+
+      - name: Generate project
+        run: xcodegen generate
+
+      # The address is not printed: the log is public.
+      - name: Settings
+        env:
+          BUBBLE_BASE_URL: https://bubble.example.com
+          RELEASE: ${{ inputs.release || false }}
+        run: |
+          asked=$(jq -r '.inputs.base_url // empty' "$GITHUB_EVENT_PATH")
+          if [ -n "$asked" ]; then
+            echo "::add-mask::$asked"
+            [[ "$asked" =~ ^https?://[A-Za-z0-9.:-]+$ ]] || { echo "::error::base_url must look like https://host or http://address:port"; exit 1; }
+            BUBBLE_BASE_URL=$asked
+          fi
+          echo "BUBBLE_BASE_URL=$BUBBLE_BASE_URL" >> "$GITHUB_ENV"
+          if [ "$RELEASE" = true ]; then echo "BUBBLE_TEST_BUILD=NO"; else echo "BUBBLE_TEST_BUILD=YES"; fi >> "$GITHUB_ENV"
+
+      - name: Build for the simulator
+        run: |
+          xcodebuild -project Bubble.xcodeproj -scheme Bubble -configuration Debug \
+            -destination 'generic/platform=iOS Simulator' -derivedDataPath build \
+            ARCHS=arm64 CODE_SIGNING_ALLOWED=NO \
+            BUBBLE_BASE_URL="$BUBBLE_BASE_URL" BUBBLE_TEST_BUILD="$BUBBLE_TEST_BUILD" build 2>&1 \
+            | tee "$RUNNER_TEMP/simulator.log" | xcbeautify --quiet
+
+      - name: Build the unsigned device app
+        run: |
+          xcodebuild -project Bubble.xcodeproj -scheme Bubble -configuration Release \
+            -destination 'generic/platform=iOS' -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            BUBBLE_BASE_URL="$BUBBLE_BASE_URL" BUBBLE_TEST_BUILD="$BUBBLE_TEST_BUILD" build 2>&1 \
+            | tee "$RUNNER_TEMP/device.log" | xcbeautify --quiet
+          mkdir Payload
+          cp -R build/Build/Products/Release-iphoneos/Bubble.app Payload/
+          zip -qry Bubble.ipa Payload
+
+      - name: Look into the app
+        run: |
+          app=Payload/Bubble.app
+          value() { plutil -extract "$1" raw "$app/Info.plist"; }
+          [ "$(value BubbleBaseURL)" = "$BUBBLE_BASE_URL" ] || { echo "::error::the server address did not arrive"; exit 1; }
+          [ "$(value BubbleTestBuild)" = "$BUBBLE_TEST_BUILD" ]
+          [ "$(value NSAppTransportSecurity.NSAllowsLocalNetworking)" = true ]
+          if value NSAppTransportSecurity.NSAllowsArbitraryLoads 2>/dev/null; then echo "::error::plain http is open to everything"; exit 1; fi
+          [ -n "$(value NSLocalNetworkUsageDescription)" ]
+          for binary in "$app/Bubble" "$app/Frameworks/WebRTC.framework/WebRTC"; do lipo "$binary" -verify_arch arm64; done
+          echo "version $(value CFBundleShortVersionString), iOS $(value MinimumOSVersion) and later"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Bubble.ipa
+          path: ios/Bubble.ipa
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v7
+        if: failure() && !inputs.base_url
+        with:
+          name: build-logs
+          path: ${{ runner.temp }}/*.log
