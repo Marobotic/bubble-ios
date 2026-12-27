@@ -1,0 +1,166 @@
+name: ios
+
+on:
+  push:
+    branches: [main, 'ios*']
+  workflow_dispatch:
+    inputs:
+      base_url:
+        description: 'Server without /api/v1, e.g. https://host or http://address:8787. The app that comes out contains it, and everybody can download that.'
+        default: ''
+      release:
+        description: 'For the store: without the sample-data switch'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # The image with the newest SDK: the look follows the current system.
+    runs-on: xcode-27
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+        working-directory: ios
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      - name: Tools
+        run: |
+          xcodebuild -version
+          brew install xcodegen
+          command -v xcbeautify || brew install xcbeautify
+
+      # In the same job: a second Mac is often not to be had, and then the whole run fails.
+      - name: Test BubbleCore
+        run: swift test --package-path Packages/BubbleCore 2>&1
+
+      # A new simulator needs minutes for its first start: that can go on while the app is built, but not during the tests: some of them measure time.
+      - name: Start the simulator
+        run: |
+          sim=$(xcrun simctl list devices available -j | jq -r '[.devices[][] | select(.name=="iPhone 17")][-1].udid')
+          echo "SIM=$sim" >> "$GITHUB_ENV"
+          nohup xcrun simctl boot "$sim" > /dev/null 2>&1 &
+
+      - name: Generate project
+        run: xcodegen generate
+
+      # The address is not printed: the log is public.
+      - name: Settings
+        env:
+          BUBBLE_BASE_URL: https://bubble.example.com
+          RELEASE: ${{ inputs.release || false }}
+        run: |
+          asked=$(jq -r '.inputs.base_url // empty' "$GITHUB_EVENT_PATH")
+          if [ -n "$asked" ]; then
+            echo "::add-mask::$asked"
+            [[ "$asked" =~ ^https?://[A-Za-z0-9.:-]+$ ]] || { echo "::error::base_url must look like https://host or http://address:port"; exit 1; }
+            BUBBLE_BASE_URL=$asked
+          fi
+          echo "BUBBLE_BASE_URL=$BUBBLE_BASE_URL" >> "$GITHUB_ENV"
+          if [ "$RELEASE" = true ]; then echo "BUBBLE_TEST_BUILD=NO"; else echo "BUBBLE_TEST_BUILD=YES"; fi >> "$GITHUB_ENV"
+
+      - name: Build for the simulator
+        run: |
+          xcodebuild -project Bubble.xcodeproj -scheme Bubble -configuration Debug \
+            -destination 'generic/platform=iOS Simulator' -derivedDataPath build \
+            ARCHS=arm64 CODE_SIGNING_ALLOWED=NO \
+            BUBBLE_BASE_URL="$BUBBLE_BASE_URL" BUBBLE_TEST_BUILD="$BUBBLE_TEST_BUILD" build 2>&1 \
+            | tee "$RUNNER_TEMP/simulator.log" | xcbeautify --quiet
+
+      - name: Build the unsigned device app
+        run: |
+          xcodebuild -project Bubble.xcodeproj -scheme Bubble -configuration Release \
+            -destination 'generic/platform=iOS' -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            BUBBLE_BASE_URL="$BUBBLE_BASE_URL" BUBBLE_TEST_BUILD="$BUBBLE_TEST_BUILD" build 2>&1 \
+            | tee "$RUNNER_TEMP/device.log" | xcbeautify --quiet
+          mkdir Payload
+          cp -R build/Build/Products/Release-iphoneos/Bubble.app Payload/
+          zip -qry Bubble.ipa Payload
+
+      - name: Look into the app
+        run: |
+          app=Payload/Bubble.app
+          value() { plutil -extract "$1" raw "$app/Info.plist"; }
+          [ "$(value BubbleBaseURL)" = "$BUBBLE_BASE_URL" ] || { echo "::error::the server address did not arrive"; exit 1; }
+          [ "$(value BubbleTestBuild)" = "$BUBBLE_TEST_BUILD" ]
+          [ "$(value NSAppTransportSecurity.NSAllowsLocalNetworking)" = true ]
+          if value NSAppTransportSecurity.NSAllowsArbitraryLoads 2>/dev/null; then echo "::error::plain http is open to everything"; exit 1; fi
+          [ -n "$(value NSLocalNetworkUsageDescription)" ]
+          for binary in "$app/Bubble" "$app/Frameworks/WebRTC.framework/WebRTC"; do lipo "$binary" -verify_arch arm64; done
+          echo "version $(value CFBundleShortVersionString), iOS $(value MinimumOSVersion) and later"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Bubble.ipa
+          path: ios/Bubble.ipa
+          if-no-files-found: error
+
+      # The real WebRTC, with and without H.265 on the other side: a call must always come together.
+      - name: Codecs and picture sizes
+        timeout-minutes: 8
+        run: |
+          xcrun simctl bootstatus "$SIM" -b > /dev/null
+          xcrun simctl install "$SIM" build/Build/Products/Debug-iphonesimulator/Bubble.app
+          xcrun simctl privacy "$SIM" grant microphone dev.marobotic.bubble
+          xcrun simctl launch --console-pty "$SIM" dev.marobotic.bubble -screen codecs 2>&1 | tee "$RUNNER_TEMP/codecs.log" \
+            | grep -a "codecs:\|H.265\|ompression session" | awk '{ key = $0; sub(/.*ompression session/, "", key) } !/ompression session/ || !seen[key]++' || true
+          mkdir -p "$RUNNER_TEMP/screens"
+          grep -a "^codecs:\|^H.265" "$RUNNER_TEMP/codecs.log" > "$RUNNER_TEMP/screens/codecs.txt" || true
+          grep -aq "codecs: ok" "$RUNNER_TEMP/codecs.log" || { echo "::error::the codec check failed"; exit 1; }
+
+      # Every screen on sample data, so that a change can be looked at without a phone.
+      - name: Pictures
+        if: success() || failure()
+        timeout-minutes: 12
+        continue-on-error: true
+        run: |
+          app=build/Build/Products/Debug-iphonesimulator/Bubble.app
+          sim=$SIM
+          time xcrun simctl bootstatus "$sim" -b > /dev/null
+          xcrun simctl status_bar "$sim" override --time 9:41 --batteryState charged --batteryLevel 100 --wifiBars 3 --cellularBars 4
+          xcrun simctl install "$sim" "$app"
+          mkdir -p "$RUNNER_TEMP/screens"
+          ready=$(xcrun simctl get_app_container "$sim" dev.marobotic.bubble data)/tmp/tour
+          shoot() { # look, screen, seconds after the app says that the screen is set
+            xcrun simctl terminate "$sim" dev.marobotic.bubble 2> /dev/null || true
+            rm -f "$ready"
+            xcrun simctl launch "$sim" dev.marobotic.bubble -screen "$2" > /dev/null
+            for _ in $(seq 60); do [ -e "$ready" ] && break; sleep 0.25; done
+            sleep "$3"
+            xcrun simctl io "$sim" screenshot "$RUNNER_TEMP/$1-$2.png" 2> /dev/null
+            sips -Z 1000 -s format jpeg "$RUNNER_TEMP/$1-$2.png" --out "$RUNNER_TEMP/screens/$1-$2.jpg" > /dev/null
+          }
+          xcrun simctl ui "$sim" appearance dark
+          shoot dark enable 3
+          time shoot dark messages 3
+          for s in thread actions group sms details compose settings calls contacts card keypad search call-incoming blocked kept kept-from block report; do shoot dark "$s" 3; done
+          shoot dark call-audio 5
+          shoot dark call-video 5
+          xcrun simctl ui "$sim" appearance light
+          for s in messages thread calls kept; do shoot light "$s" 3; done
+          shoot light call-video 5
+          xcrun simctl ui "$sim" content_size accessibility-large
+          for s in messages thread calls; do shoot large "$s" 3; done
+          xcrun simctl shutdown "$sim"
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: screens
+          path: ${{ runner.temp }}/screens
+          if-no-files-found: ignore
+
+      - uses: actions/upload-artifact@v7
+        if: failure() && !inputs.base_url
+        with:
+          name: build-logs
+          path: ${{ runner.temp }}/*.log
