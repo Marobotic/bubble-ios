@@ -1,0 +1,311 @@
+import AVFoundation
+import Foundation
+
+// The seams between the screens and the engines.
+
+// MARK: - Messages
+
+public struct OutgoingMessage: Sendable {
+    public var id: String
+    public var text: String
+    public var attachments: [Attachment]
+    public var replyTo: String?
+
+    public init(id: String = UUID().uuidString.lowercased(), text: String = "", attachments: [Attachment] = [], replyTo: String? = nil) {
+        self.id = id
+        self.text = text
+        self.attachments = attachments
+        self.replyTo = replyTo
+    }
+}
+
+/// Local storage of conversations. The real one sits on top of `BubbleTransport`.
+public protocol ThreadStore: AnyObject, Sendable {
+    /// Newest first, pinned first.
+    func threads() -> AsyncStream<[ChatThread]>
+    /// Oldest first.
+    func messages(in threadID: String) -> AsyncStream<[Message]>
+    /// Who is typing right now.
+    func typing(in threadID: String) -> AsyncStream<Set<PhoneNumber>>
+
+    /// Finds or makes the conversation with these numbers (more than one = a group).
+    func thread(with members: [PhoneNumber], groupName: String?) async throws -> ChatThread
+    /// Returns once the message is in the thread as "sending"; progress arrives on `messages(in:)`.
+    func send(_ message: OutgoingMessage, in threadID: String) async throws
+    func retry(_ messageID: String, in threadID: String) async throws
+    func react(_ emoji: String?, to messageID: String, in threadID: String) async throws
+    func edit(_ messageID: String, in threadID: String, text: String) async throws
+    func unsend(_ messageID: String, in threadID: String) async throws
+    /// Removes it from this phone only.
+    func deleteMessage(_ messageID: String, in threadID: String) async throws
+
+    func markRead(_ threadID: String, sendReceipt: Bool) async
+    func markUnread(_ threadID: String) async
+    func setMuted(_ muted: Bool, threadID: String) async
+    func setPinned(_ pinned: Bool, threadID: String) async
+    func deleteThread(_ threadID: String) async
+    func setTyping(_ typing: Bool, in threadID: String) async
+    /// Messages whose text contains `query`.
+    func search(_ query: String) async -> [Message]
+
+    func renameGroup(_ threadID: String, to name: String) async throws
+    func addMembers(_ members: [PhoneNumber], to threadID: String) async throws
+    func leaveGroup(_ threadID: String) async throws
+}
+
+// MARK: - Server
+
+/// One try to find this phone's number: it calls `gateway`, and the caller ID is the number.
+public struct Detection: Sendable, Equatable {
+    public var id: String
+    public var gateway: PhoneNumber
+    public var expiresIn: TimeInterval
+
+    public init(id: String, gateway: PhoneNumber, expiresIn: TimeInterval) {
+        self.id = id
+        self.gateway = gateway
+        self.expiresIn = expiresIn
+    }
+}
+
+public enum Registration: Equatable, Sendable {
+    case signedOut
+    /// Another phone holds this number and is asked whether it may move here. Nothing works until then.
+    case waiting(PhoneNumber)
+    case registered(Profile)
+}
+
+/// Something about the devices of my number that I have to see, kept until I have.
+public struct DeviceNotice: Identifiable, Hashable, Codable, Sendable {
+    public enum Kind: String, Codable, Sendable {
+        /// Bubble was enabled for my number on `name`.
+        case enabled
+        /// `name` wants my number: `answerClaim`.
+        case claim
+        /// My other phone did not let the number move here.
+        case refused
+    }
+
+    public var id: String
+    public var kind: Kind
+    public var name: String
+
+    public init(id: String = UUID().uuidString.lowercased(), kind: Kind, name: String = "") {
+        self.id = id
+        self.kind = kind
+        self.name = name
+    }
+}
+
+public struct BubbleUser: Hashable, Sendable {
+    public var number: PhoneNumber
+    public var name: String?
+
+    public init(number: PhoneNumber, name: String? = nil) {
+        self.number = number
+        self.name = name
+    }
+}
+
+public enum ReceiptKind: String, Sendable { case delivered, read }
+
+/// Durable events (CONTRACT.md §5.2) plus typing.
+public enum TransportEvent: Sendable {
+    case message(Message)
+    case edited(id: String, threadID: String, text: String)
+    case unsent(id: String, threadID: String)
+    case reaction(messageID: String, threadID: String, from: PhoneNumber, emoji: String?)
+    case receipt(threadID: String, from: PhoneNumber, kind: ReceiptKind, upTo: String, date: Date)
+    /// `members` are the others; `left` is set when I am not among them any more.
+    case group(ChatThread, change: String, by: PhoneNumber, date: Date)
+    case missedCall(id: String, from: PhoneNumber, video: Bool, date: Date)
+    case profile(BubbleUser)
+    case typing(threadID: String, from: PhoneNumber, on: Bool)
+}
+
+public enum BubbleError: LocalizedError, Equatable {
+    case badNumber, slowDown, signedOut, offline, notRegistered, notAllowed, tooBig
+    /// No iPhone can be enabled on this server now, and nothing about this one is the reason.
+    case cannotEnable(Missing)
+    /// The server wants to be shown again that this is a real iPhone.
+    case notChecked
+    /// My other phone said no.
+    case refused
+    /// The server is up but failing; worth another try later.
+    case unavailable
+    /// A server error code this app does not know: show the server's own message.
+    case server(String)
+
+    /// What the server lacks.
+    public enum Missing: Sendable, CaseIterable {
+        /// A phone that sees who is calling.
+        case gateway
+        /// What it takes to check that an iPhone is a real one.
+        case iPhoneCheck
+        /// The whole way of finding a number by a call: an older server.
+        case detection
+    }
+
+    public var errorDescription: String? {
+        switch self {
+        case .badNumber: return "That doesn't look like a phone number."
+        case .slowDown: return "Too many tries. Wait a while, then try again."
+        case .signedOut: return "Bubble is off for this number. Enable it again."
+        case .offline: return "No connection. Try again when you're online."
+        case .notRegistered: return "This number is not on Bubble."
+        case .notAllowed: return "You can't do that."
+        case .tooBig: return "That's too large to send."
+        case .cannotEnable(.gateway):
+            return "The server has no phone connected that could see your call, so it can't find your number. Nothing is wrong with your iPhone."
+        case .cannotEnable(.iPhoneCheck): return "This server isn't set up to check iPhones yet. Nothing is wrong with your iPhone."
+        case .cannotEnable(.detection): return "This server can't find the number of an iPhone. Nothing is wrong with your iPhone."
+        case .notChecked: return "This iPhone could not be checked. Try again."
+        case .refused: return "Your other phone said no."
+        case .unavailable: return "Bubble is having trouble. Try again in a moment."
+        case .server(let message): return message
+        }
+    }
+}
+
+/// The wire (CONTRACT.md).
+public protocol BubbleTransport: AnyObject, Sendable {
+    func registration() -> AsyncStream<Registration>
+    /// The number to call for enabling. Throws `cannotEnable` when that would lead nowhere.
+    func enablingNumber() async throws -> PhoneNumber
+    func startDetection() async throws -> Detection
+    /// Returns as soon as the call has reached the other side and this phone is signed in.
+    func finishDetection(_ detection: Detection) async throws
+    func deviceNotices() -> AsyncStream<[DeviceNotice]>
+    func answerClaim(_ id: String, allow: Bool) async throws
+    func dismissNotice(_ id: String)
+    /// `DELETE /me/device`.
+    func turnOff() async throws
+    func updateProfile(name: String, photo: Data?) async throws
+    /// Which of these have Bubble. The server does not keep the list.
+    func lookup(_ numbers: [PhoneNumber]) async throws -> [BubbleUser]
+    /// Returns the server's time for the message.
+    func send(_ message: OutgoingMessage, conversation: String) async throws -> Date
+    func edit(_ messageID: String, conversation: String, text: String) async throws
+    func unsend(_ messageID: String, conversation: String) async throws
+    func react(_ emoji: String?, to messageID: String, conversation: String) async throws
+    func receipt(_ kind: ReceiptKind, conversation: String, upTo messageID: String) async throws
+    func typing(_ on: Bool, conversation: String) async
+    /// Changes who is blocked on the server, and returns everybody who is.
+    func changeBlocks(add: [PhoneNumber], remove: [PhoneNumber]) async throws -> [PhoneNumber]
+    func reportSpam(_ report: SpamReport) async throws
+    /// Every group this number is in; asked once on a new or reinstalled phone.
+    func groups() async throws -> [ChatThread]
+    func createGroup(id: String, name: String?, members: [PhoneNumber]) async throws -> ChatThread
+    func updateGroup(_ conversation: String, name: String?, add: [PhoneNumber], remove: [PhoneNumber]) async throws -> ChatThread
+    /// Returns the attachment with its server id. `progress` runs from 0 to 1.
+    func upload(_ file: URL, mime: String, name: String?, progress: @escaping @Sendable (Double) -> Void) async throws -> Attachment
+    /// Request with the auth header, for streaming / Range downloads.
+    func attachmentRequest(id: String) throws -> URLRequest
+    /// Where durable events and typing go. An event is acknowledged to the server only after
+    /// the handler returns, so the handler must have stored it; throwing means "send it again".
+    func setEventHandler(_ handler: @escaping @Sendable (TransportEvent) async throws -> Void)
+}
+
+// MARK: - Contacts
+
+public protocol ContactsStore: AnyObject, Sendable {
+    /// Sorted by name.
+    func contacts() -> AsyncStream<[Contact]>
+    func save(_ contact: Contact) async throws
+    /// Read the address book again (after permission was given, or on return to the app).
+    func refresh() async
+}
+
+public extension ContactsStore {
+    func refresh() async {}
+}
+
+// MARK: - Attachments
+
+public protocol AttachmentSource: AnyObject, Sendable {
+    /// A local file, downloading it first if needed.
+    func file(for attachment: Attachment) async throws -> URL
+    /// Playable at once: the local file, or a stream that downloads as it plays.
+    func asset(for attachment: Attachment) -> AVURLAsset?
+}
+
+// MARK: - Calls
+
+public protocol CallController: AnyObject, Sendable {
+    /// nil when there is no call.
+    func activeCall() -> AsyncStream<ActiveCall?>
+    /// Newest first.
+    func log() -> AsyncStream<[CallLogEntry]>
+    func start(_ number: PhoneNumber, video: Bool) async throws
+    /// Takes a ringing incoming call. `end()` declines it.
+    func answer() async
+    func end() async
+    func setMuted(_ muted: Bool) async
+    func setSpeaker(_ speaker: Bool) async
+    /// The camera, at any time, without asking the other side.
+    func setVideo(_ on: Bool) async
+    /// For this call.
+    func setQuality(_ quality: VideoQuality) async
+    func flipCamera() async
+    func deleteLogEntry(_ id: String) async
+}
+
+// MARK: - Settings
+
+/// Somebody to call with one tap, and how.
+public struct Favourite: Hashable, Codable, Sendable, Identifiable {
+    public var number: PhoneNumber
+    public var video: Bool
+    public var id: String { number.e164 + (video ? "/video" : "/audio") }
+
+    public init(number: PhoneNumber, video: Bool = false) {
+        self.number = number
+        self.video = video
+    }
+}
+
+public struct SettingsValues: Equatable, Codable, Sendable {
+    public var sendReadReceipts = true
+    public var notifications = true
+    /// What a new call starts with; nil = auto.
+    public var videoQuality: VideoQuality?
+    /// nil = none yet. (Optional, so that settings saved by an older build can still be read.)
+    public var favourites: [Favourite]?
+    /// Missed calls up to here have been seen.
+    public var callsSeen: Date?
+    /// How long blocked messages and calls are kept; 0 = for ever, nil = 90.
+    public var keepBlockedDays: Int?
+    /// First-run screens (enabling, contacts, notifications) are done.
+    public var onboarded = false
+
+    public init() {}
+}
+
+public protocol AppSettings: AnyObject, Sendable {
+    func values() -> AsyncStream<SettingsValues>
+    func update(_ change: @Sendable (inout SettingsValues) -> Void) async
+}
+
+// MARK: - Wiring
+
+public struct BubbleGraph: Sendable {
+    public var threads: any ThreadStore
+    public var transport: any BubbleTransport
+    public var contacts: any ContactsStore
+    public var calls: any CallController
+    public var settings: any AppSettings
+    public var attachments: any AttachmentSource
+    public var blocks: any BlockList
+
+    public init(threads: any ThreadStore, transport: any BubbleTransport, contacts: any ContactsStore,
+                calls: any CallController, settings: any AppSettings, attachments: any AttachmentSource,
+                blocks: any BlockList) {
+        self.threads = threads
+        self.transport = transport
+        self.contacts = contacts
+        self.calls = calls
+        self.settings = settings
+        self.attachments = attachments
+        self.blocks = blocks
+    }
+}
