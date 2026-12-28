@@ -1,0 +1,348 @@
+import AVFoundation
+import BubbleCore
+import BubbleNet
+import UIKit
+import VideoToolbox
+import WebRTC
+
+/// WebRTC can encode H.265 on the video chip, but leaves it out of its own list.
+private final class Encoders: RTCDefaultVideoEncoderFactory {
+    override func supportedCodecs() -> [RTCVideoCodecInfo] { super.supportedCodecs() + [RTCVideoCodecInfo(name: "H265")] }
+}
+
+/// One call's peer connection, camera and video views.
+@MainActor
+final class WebRTCMedia: NSObject, CallMedia {
+    private static let factory: RTCPeerConnectionFactory = {
+        RTCInitializeSSL()
+        return RTCPeerConnectionFactory(encoderFactory: Encoders(),
+                                        decoderFactory: RTCDefaultVideoDecoderFactory())
+    }()
+
+    var onCandidate: ((IceCandidate) -> Void)?
+    var onState: ((MediaState) -> Void)?
+
+    let localView = RTCMTLVideoView()
+    let remoteView = RTCMTLVideoView()
+
+    private var connection: RTCPeerConnection?
+    private var audioTrack: RTCAudioTrack?
+    private var videoTrack: RTCVideoTrack?
+    private var remoteTrack: RTCVideoTrack?
+    private var capturer: RTCCameraVideoCapturer?
+    private var front = true
+    private var muted = false
+    private var held = false
+    private var videoOn = false
+    private var limit: VideoLimit?
+    /// The short side of what the camera delivers.
+    private var captured = 720
+    private var missing: [String]
+
+    /// Off until two iPhones have shown that it works: in the simulator nothing of it can be decoded. In test builds it is in Settings.
+    nonisolated static let hevcKey = "bubble.hevc"
+    nonisolated static var usesHEVC: Bool {
+        UserDefaults.standard.bool(forKey: hevcKey) && VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC)
+    }
+
+    /// `missing`: codecs, or profiles of H.264, that are not offered.
+    init(missing: [String] = WebRTCMedia.usesHEVC ? [] : ["H265"]) {
+        self.missing = missing
+        super.init()
+    }
+
+    private var plain: RTCMediaConstraints {
+        RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil)
+    }
+
+    func start(ice: IceServers, video: Bool) async throws {
+        guard await AVAudioApplication.requestRecordPermission() else {
+            throw BubbleError.server("Allow Bubble to use the microphone in Settings to make calls.")
+        }
+        if video { _ = await AVCaptureDevice.requestAccess(for: .video) }
+
+        let configuration = RTCConfiguration()
+        configuration.iceServers = ice.iceServers.map {
+            RTCIceServer(urlStrings: $0.urls, username: $0.username, credential: $0.credential)
+        }
+        configuration.sdpSemantics = .unifiedPlan
+        configuration.bundlePolicy = .maxBundle
+        configuration.continualGatheringPolicy = .gatherContinually
+        guard let connection = Self.factory.peerConnection(with: configuration, constraints: plain, delegate: self) else {
+            throw BubbleError.unavailable
+        }
+        self.connection = connection
+
+        // Echo cancellation and noise suppression are WebRTC's defaults.
+        let audio = Self.factory.audioTrack(with: Self.factory.audioSource(with: nil), trackId: "audio")
+        connection.add(audio, streamIds: ["bubble"])
+        audioTrack = audio
+
+        // There is always a video line, so the camera can be turned on later.
+        let source = Self.factory.videoSource()
+        let picture = Self.factory.videoTrack(with: source, trackId: "video")
+        connection.add(picture, streamIds: ["bubble"])
+        videoTrack = picture
+        preferHardware(connection)
+        capturer = RTCCameraVideoCapturer(delegate: source)
+        localView.videoContentMode = .scaleAspectFill
+        remoteView.videoContentMode = .scaleAspectFill
+        picture.add(localView)
+        videoOn = video
+        picture.isEnabled = video
+        if video { capture() }
+    }
+
+    /// H.265 first, then H.264: both run on the video chip of every iPhone this app supports, and H.265 needs
+    /// fewer bits. If the other phone has no H.265, WebRTC settles on the next one both know.
+    private func preferHardware(_ connection: RTCPeerConnection) {
+        guard let line = connection.transceivers.first(where: { $0.mediaType == .video }) else { return }
+        func rank(_ codec: RTCRtpCodecCapability) -> Int {
+            switch codec.name.uppercased() {
+            case "H265": return 0
+            case "H264": return 1
+            default: return 2
+            }
+        }
+        // WebRTC takes a preference only for what it can receive.
+        let all = Self.factory.rtpReceiverCapabilities(forKind: kRTCMediaStreamTrackKindVideo).codecs
+            .filter { codec in !missing.contains { codec.name.uppercased() == $0 || codec.parameters["profile-level-id"]?.hasPrefix($0) == true } }
+        guard !all.isEmpty else { return }
+        // Within a rank the order stays as WebRTC has it.
+        line.codecPreferences = all.enumerated()
+            .sorted { (rank($0.element), $0.offset) < (rank($1.element), $1.offset) }
+            .map(\.element)
+    }
+
+    func dropHEVC() -> Bool {
+        guard let connection, !missing.contains("H265") else { return false }
+        missing.append("H265")
+        preferHardware(connection)
+        return true
+    }
+
+    func offer(restart: Bool) async throws -> String {
+        guard let connection else { throw BubbleError.unavailable }
+        let constraints = RTCMediaConstraints(
+            mandatoryConstraints: restart ? [kRTCMediaConstraintsIceRestart: kRTCMediaConstraintsValueTrue] : nil,
+            optionalConstraints: nil)
+        let offer = try await connection.offer(for: constraints)
+        try await connection.setLocalDescription(offer)
+        return offer.sdp
+    }
+
+    func answer(to offer: String) async throws -> String {
+        guard let connection else { throw BubbleError.unavailable }
+        if connection.signalingState == .haveLocalOffer {
+            try await connection.setLocalDescription(RTCSessionDescription(type: .rollback, sdp: ""))
+        }
+        try await connection.setRemoteDescription(RTCSessionDescription(type: .offer, sdp: offer))
+        let answer = try await connection.answer(for: plain)
+        try await connection.setLocalDescription(answer)
+        showRemote()
+        return answer.sdp
+    }
+
+    func apply(answer: String) async throws {
+        guard let connection else { throw BubbleError.unavailable }
+        try await connection.setRemoteDescription(RTCSessionDescription(type: .answer, sdp: answer))
+        showRemote()
+    }
+
+    private func showRemote() {
+        guard remoteTrack == nil,
+              let track = connection?.transceivers.first(where: { $0.mediaType == .video })?.receiver.track as? RTCVideoTrack
+        else { return }
+        remoteTrack = track
+        track.add(remoteView)
+    }
+
+    func add(_ candidate: IceCandidate) {
+        let ice = RTCIceCandidate(sdp: candidate.candidate, sdpMLineIndex: candidate.sdpMLineIndex ?? 0,
+                                  sdpMid: candidate.sdpMid)
+        connection?.add(ice) { _ in }
+    }
+
+    func setMuted(_ muted: Bool) {
+        self.muted = muted
+        audioTrack?.isEnabled = !muted && !held
+    }
+
+    func setVideo(_ on: Bool) {
+        videoOn = on
+        videoTrack?.isEnabled = on && !held
+        if on {
+            Task {
+                if await AVCaptureDevice.requestAccess(for: .video), videoOn { capture() }
+            }
+        } else {
+            capturer?.stopCapture()
+        }
+    }
+
+    func setHeld(_ held: Bool) {
+        self.held = held
+        audioTrack?.isEnabled = !muted && !held
+        videoTrack?.isEnabled = videoOn && !held
+    }
+
+    func setSpeaker(_ on: Bool) {
+        try? AVAudioSession.sharedInstance().overrideOutputAudioPort(on ? .speaker : .none)
+    }
+
+    func flipCamera() {
+        front.toggle()
+        if videoOn { capture() }
+    }
+
+    // MARK: Quality
+
+    var canSend1080: Bool {
+        // A hot phone slows down and dims its screen; 720p is a lot less work.
+        let heat = ProcessInfo.processInfo.thermalState
+        return heat != .serious && heat != .critical
+    }
+
+    var hasHeadset: Bool {
+        AVAudioSession.sharedInstance().currentRoute.outputs.contains {
+            [.headphones, .bluetoothA2DP, .bluetoothHFP, .bluetoothLE, .carAudio, .usbAudio].contains($0.portType)
+        }
+    }
+
+    func limitVideo(_ limit: VideoLimit?) {
+        self.limit = limit
+        // The camera only does the work of 1080p when it is sent.
+        let wanted = limit?.height == 1080 ? 1080 : 720
+        if videoOn, wanted != captured { capture() }
+        guard let sender = connection?.transceivers.first(where: { $0.mediaType == .video })?.sender else { return }
+        let parameters = sender.parameters
+        for encoding in parameters.encodings {
+            encoding.isActive = limit != nil
+            guard let limit else { continue }
+            encoding.maxBitrateBps = NSNumber(value: limit.kilobits * 1000)
+            encoding.maxFramerate = NSNumber(value: limit.framesPerSecond)
+            encoding.scaleResolutionDownBy = NSNumber(value: max(1, Double(captured) / Double(limit.height)))
+        }
+        // Within a step WebRTC gives up some frames and some sharpness, not all of one.
+        parameters.degradationPreference = NSNumber(value: RTCDegradationPreference.balanced.rawValue)
+        sender.parameters = parameters
+    }
+
+    func stats() async -> MediaStats? {
+        guard let connection else { return nil }
+        return await withCheckedContinuation { continuation in
+            connection.statistics { report in continuation.resume(returning: MediaStats(report)) }
+        }
+    }
+
+    #if DEBUG
+    /// A camera's frame, for the check in the simulator, which has no camera.
+    func feed(_ picture: CVPixelBuffer) {
+        guard let capturer else { return }
+        videoTrack?.isEnabled = true
+        captured = min(CVPixelBufferGetWidth(picture), CVPixelBufferGetHeight(picture))
+        let now = Int64(CACurrentMediaTime() * Double(NSEC_PER_SEC))
+        capturer.delegate?.capturer(capturer, didCapture: RTCVideoFrame(buffer: RTCCVPixelBuffer(pixelBuffer: picture),
+                                                                        rotation: ._90, timeStampNs: now))
+    }
+    #endif
+
+    /// The camera format closest to 720p (or 1080p), at up to 30 frames a second.
+    private func capture() {
+        captured = limit?.height == 1080 ? 1080 : 720
+        let height = Int32(captured), width = height * 16 / 9
+        let position: AVCaptureDevice.Position = front ? .front : .back
+        func distance(_ format: AVCaptureDevice.Format) -> Int32 {
+            let size = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
+            return abs(size.width - width) + abs(size.height - height)
+        }
+        guard let device = RTCCameraVideoCapturer.captureDevices().first(where: { $0.position == position }),
+              let format = RTCCameraVideoCapturer.supportedFormats(for: device).min(by: { distance($0) < distance($1) })
+        else { return }
+        let fastest = format.videoSupportedFrameRateRanges.map(\.maxFrameRate).max() ?? 30
+        capturer?.startCapture(with: device, format: format, fps: Int(min(fastest, 30)))
+        localView.transform = CGAffineTransform(scaleX: front ? -1 : 1, y: 1)
+    }
+
+    func close() {
+        capturer?.stopCapture()
+        capturer = nil
+        videoTrack?.remove(localView)
+        remoteTrack?.remove(remoteView)
+        connection?.close()
+        connection = nil
+        audioTrack = nil
+        videoTrack = nil
+        remoteTrack = nil
+    }
+}
+
+private extension MediaStats {
+    /// Names as in the W3C's list of WebRTC statistics.
+    init(_ report: RTCStatisticsReport) {
+        self.init()
+        let all = report.statistics
+        func number(_ item: RTCStatistics, _ key: String) -> Double? { (item.values[key] as? NSNumber)?.doubleValue }
+        func text(_ item: RTCStatistics, _ key: String) -> String? { item.values[key] as? String }
+        func picture(_ item: RTCStatistics, _ chip: String, _ maker: String) -> CallQuality.Picture? {
+            guard let width = number(item, "frameWidth"), let height = number(item, "frameHeight") else { return nil }
+            let codec = text(item, "codecId").flatMap { all[$0] }.flatMap { text($0, "mimeType") } ?? ""
+            let hardware = (item.values[chip] as? NSNumber)?.boolValue ?? text(item, maker).map { $0.contains("VideoToolbox") }
+            return CallQuality.Picture(height: Int(min(width, height)), framesPerSecond: Int(number(item, "framesPerSecond") ?? 0),
+                                       codec: codec.components(separatedBy: "/").last ?? "", hardware: hardware)
+        }
+        for item in all.values {
+            switch item.type {
+            case "inbound-rtp":
+                packetsReceived += Int(number(item, "packetsReceived") ?? 0)
+                packetsLost += Int(number(item, "packetsLost") ?? 0)
+                jitter = max(jitter ?? 0, number(item, "jitter") ?? 0)
+                if text(item, "kind") == "video" {
+                    framesReceived = Int(number(item, "framesReceived") ?? 0)
+                    framesDecoded = Int(number(item, "framesDecoded") ?? 0)
+                    pictureBytes = Int(number(item, "bytesReceived") ?? 0)
+                    receiving = picture(item, "powerEfficientDecoder", "decoderImplementation")
+                }
+            case "outbound-rtp" where text(item, "kind") == "video":
+                sending = picture(item, "powerEfficientEncoder", "encoderImplementation")
+            case "remote-inbound-rtp":
+                theirLoss = max(theirLoss ?? 0, number(item, "fractionLost") ?? 0)
+                if let time = number(item, "roundTripTime") { roundTrip = max(roundTrip ?? 0, time) }
+            case "transport":
+                guard let pair = text(item, "selectedCandidatePairId").flatMap({ all[$0] }) else { continue }
+                available = number(pair, "availableOutgoingBitrate").map { Int($0 / 1000) }
+                bytes += Int(number(pair, "bytesSent") ?? 0) + Int(number(pair, "bytesReceived") ?? 0)
+                if roundTrip == nil { roundTrip = number(pair, "currentRoundTripTime") }
+            default:
+                break
+            }
+        }
+    }
+}
+
+extension WebRTCMedia: RTCPeerConnectionDelegate {
+    nonisolated func peerConnection(_ peerConnection: RTCPeerConnection, didGenerate candidate: RTCIceCandidate) {
+        let ice = IceCandidate(candidate: candidate.sdp, sdpMid: candidate.sdpMid, sdpMLineIndex: candidate.sdpMLineIndex)
+        Task { @MainActor in self.onCandidate?(ice) }
+    }
+
+    nonisolated func peerConnection(_ peerConnection: RTCPeerConnection, didChange newState: RTCPeerConnectionState) {
+        let state: MediaState
+        switch newState {
+        case .connected: state = .connected
+        case .disconnected: state = .disconnected
+        case .failed: state = .failed
+        default: return
+        }
+        Task { @MainActor in self.onState?(state) }
+    }
+
+    nonisolated func peerConnection(_ peerConnection: RTCPeerConnection, didChange stateChanged: RTCSignalingState) {}
+    nonisolated func peerConnection(_ peerConnection: RTCPeerConnection, didAdd stream: RTCMediaStream) {}
+    nonisolated func peerConnection(_ peerConnection: RTCPeerConnection, didRemove stream: RTCMediaStream) {}
+    nonisolated func peerConnectionShouldNegotiate(_ peerConnection: RTCPeerConnection) {}
+    nonisolated func peerConnection(_ peerConnection: RTCPeerConnection, didChange newState: RTCIceConnectionState) {}
+    nonisolated func peerConnection(_ peerConnection: RTCPeerConnection, didChange newState: RTCIceGatheringState) {}
+    nonisolated func peerConnection(_ peerConnection: RTCPeerConnection, didRemove candidates: [RTCIceCandidate]) {}
+    nonisolated func peerConnection(_ peerConnection: RTCPeerConnection, didOpen dataChannel: RTCDataChannel) {}
+}
