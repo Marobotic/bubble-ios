@@ -1,0 +1,103 @@
+name: ios
+
+on:
+  push:
+    branches: [main, 'ios*']
+  workflow_dispatch:
+    inputs:
+      base_url:
+        description: 'Server without /api/v1, e.g. https://host or http://address:8787. The app that comes out contains it, and everybody can download that.'
+        default: ''
+      release:
+        description: 'For the store: without the sample-data switch'
+        type: boolean
+        default: false
+      runner:
+        description: 'xcode-27 has the newest SDK. When GitHub has no machine for either, macos-26-intel builds the same app'
+        type: choice
+        options: [macos-26, macos-26-intel, xcode-27]
+        default: macos-26
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # The look follows the SDK. Everything newer than iOS 17 is behind `#available`, so all of them can build it.
+    # A push says which one it wants in its message, see tools/ios-ci.sh.
+    runs-on: >-
+      ${{ inputs.runner
+      || contains(github.event.head_commit.message, '[macos-26-intel]') && 'macos-26-intel'
+      || contains(github.event.head_commit.message, '[xcode-27]') && 'xcode-27'
+      || 'macos-26' }}
+    timeout-minutes: 75
+    defaults:
+      run:
+        shell: bash
+        working-directory: ios
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      - name: Tools
+        run: |
+          xcodebuild -version
+          brew install xcodegen
+          command -v xcbeautify || brew install xcbeautify
+
+      # A new simulator needs minutes for its first start: that can go on while the app is built, but not during the tests: some of them measure time.
+      - name: Start the simulator
+        run: |
+          # The newest iOS that is there; an image can have several.
+          sim=$(xcrun simctl list devices available -j | jq -r '[.devices | to_entries[] | select(.key | contains("iOS")) | (.key | [scan("[0-9]+") | tonumber]) as $version
+            | .value[] | select(.name=="iPhone 17") | {version: $version, udid}] | sort_by(.version)[-1].udid')
+          xcrun simctl list devices available | grep -B40 "$sim" | grep "^--" | tail -1 || true
+          echo "SIM=$sim" >> "$GITHUB_ENV"
+          nohup xcrun simctl boot "$sim" > /dev/null 2>&1 &
+
+      - name: Generate project
+        run: xcodegen generate
+
+      # The address is not printed: the log is public.
+      - name: Settings
+        env:
+          BUBBLE_BASE_URL: https://bubble.example.com
+          RELEASE: ${{ inputs.release || false }}
+        run: |
+          asked=$(jq -r '.inputs.base_url // empty' "$GITHUB_EVENT_PATH")
+          if [ -n "$asked" ]; then
+            echo "::add-mask::$asked"
+            [[ "$asked" =~ ^https?://[A-Za-z0-9.:-]+$ ]] || { echo "::error::base_url must look like https://host or http://address:port"; exit 1; }
+            BUBBLE_BASE_URL=$asked
+          fi
+          echo "BUBBLE_BASE_URL=$BUBBLE_BASE_URL" >> "$GITHUB_ENV"
+          if [ "$RELEASE" = true ]; then echo "BUBBLE_TEST_BUILD=NO"; else echo "BUBBLE_TEST_BUILD=YES"; fi >> "$GITHUB_ENV"
+
+      - name: Probe
+        run: |
+          build() {
+            xcodebuild -project Bubble.xcodeproj -scheme Bubble -configuration Debug -destination 'generic/platform=iOS Simulator' \
+              -derivedDataPath build ARCHS="$(uname -m)" "$@" BUBBLE_BASE_URL="$BUBBLE_BASE_URL" BUBBLE_TEST_BUILD="$BUBBLE_TEST_BUILD" build 2>&1 | xcbeautify --quiet
+          }
+          try() {
+            echo "=== $1"
+            app=build/Build/Products/Debug-iphonesimulator/Bubble.app
+            codesign -dv "$app" 2>&1 | grep -E "Identifier|Signature|flags|not signed" || true
+            strings -a "$app/Bubble" "$app"/*.dylib 2>/dev/null | grep -A1 "<key>\(application-identifier\|aps-environment\|com.apple.developer.siri\)" || true
+            xcrun simctl uninstall "$SIM" dev.marobotic.bubble || true
+            xcrun simctl install "$SIM" "$app"
+            sleep 5
+            xcrun simctl launch --console-pty "$SIM" dev.marobotic.bubble -screen offers 2>&1 | grep -a "^offers:" || true
+            xcrun simctl spawn "$SIM" log show --last 40s --info --debug --style compact 2>/dev/null \
+              | grep -iE "donat|entitle|INInteraction|CSIndex|searchableindex" | grep -iE "bubble|intents|spotlight|search" | cut -c1-420 | head -60 || true
+          }
+          build CODE_SIGNING_ALLOWED=NO
+          xcrun simctl bootstatus "$SIM" -b > /dev/null
+          try "as now: not signed"
+          build CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual; try "signed to run locally"
+          /usr/libexec/PlistBuddy -c "Add :com.apple.developer.siri bool true" Bubble/Bubble.entitlements
+          build CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual; try "signed to run locally, with the Siri entitlement"
+          exit 1  # so that the script fetches the log
