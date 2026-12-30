@@ -1,0 +1,8 @@
+Bubble/Info.plist
+Bubble/Bubble.entitlements
+*.xcodeproj/
+.swiftpm/
+.build/
+build/
+Payload/
+*.ipa
